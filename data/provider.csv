@@ -1,0 +1,7 @@
+provider_id,raw_name,raw_npi,raw_phone,raw_address,raw_specialty,raw_credential
+1,John E Smith Jr MD,1275521361,908-454-0370,"755 Memorial Parkway, Phillipsburg, NJ",Hematology & Oncology,MD
+2,Thomas P Smith Jr,1205996980,716-674-0000,"960 Center Road, West Seneca, NY",Cardiovascular Disease,MD
+3,John Doe (Fake NPI),9999999999,800-555-1234,"100 Fictional St, Fake City, CO",Family Medicine,DO
+4,Dr Michael Smith,1376502914,203-384-3873,"226 Mill Hill Ave 3RD FLOOR, Bridgeport, CT",Internal Medicine,MD
+5,Organization Test,,888-555-9999,"100 Industrial Way, Newark, DE",Orthopaedic Surgery,DO
+6,Alexander J Smith DMD,1235798927,616-403-3778,"431 Summit Street, Elgin, IL",Dentist,DMD

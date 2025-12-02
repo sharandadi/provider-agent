@@ -1,0 +1,21 @@
+# --- Core Data & UI Stack ---
+streamlit
+pandas
+pydantic
+requests
+python-dotenv
+fpdf
+
+# --- LLM Orchestration & Observability ---
+openai
+pyautogen
+langfuse
+
+# --- Data Validation & Agents ---
+duckduckgo-search
+thefuzz
+googlemaps
+
+# --- Unstructured Data (OCR) ---
+pytesseract
+pdf2image
