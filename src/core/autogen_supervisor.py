@@ -9,40 +9,72 @@ from src.agents.web_agent import WebValidationAgent
 from src.agents.ocr_agent import OCRAgent
 from src.agents.maps_agent import MapsValidationAgent
 from src.models import ComprehensiveProviderInput
+from src.core.cache_manager import CACHE # <-- NEW: Persistent Cache
 from thefuzz import fuzz
-from functools import lru_cache 
 
-try:
-    from langfuse.decorators import observe
-    from langfuse import Langfuse
-    langfuse = Langfuse() 
-except ImportError:
-    def observe(*args, **kwargs):
-        def decorator(func):
-            return func
-        return decorator
-    print("Warning: Langfuse not imported. Check observability dependencies.")
+# --- OBSERVABILITY (Langfuse) ---
+from langfuse import observe
+from langfuse import Langfuse
+# Initialize to check/warn but don't crash if keys missing (SDK handles it gracefully usually, 
+# but we want to be sure imports work)
 
 # Global definitions needed by the supervisor logic
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
 FALLBACK_MODEL_NAME = "gpt-4o-mini" # Fallback if Gemini is not available
 
-class AutoGenSupervisor:
-    @lru_cache(maxsize=128)
-    def cached_npi_lookup(self, npi_number: str) -> Dict[str, Any]:
-        """Wrapper for NPI lookup with caching."""
-        return self.npi_agent.lookup_by_npi(npi_number)
+# --- SHARED AGENTS & CACHE (Module Level for Thread Safety) ---
+_SHARED_NPI_AGENT = NPIAgent()
+_SHARED_MAPS_AGENT = MapsValidationAgent()
 
-    @lru_cache(maxsize=128)
-    def cached_maps_validation(self, address_key: str, zip_code: str) -> Dict[str, Any]:
-        """Wrapper for Maps validation with caching."""
-        return self.maps_agent.validate_address(address_key.split('|')[0], zip_code)
+# REPLACED @lru_cache with Persistent Cache Logic
+
+def cached_npi_lookup(npi_number: str) -> Dict[str, Any]:
+    """Module-level wrapper for NPI lookup with PERSISTENT shared caching."""
+    cache_key = f"npi_{npi_number}"
+    
+    # Check Disk Cache
+    cached = CACHE.get(cache_key)
+    if cached:
+        # print(f"[Cache Hit] NPI {npi_number}")
+        return cached
+    
+    # Fetch Live
+    result = _SHARED_NPI_AGENT.lookup_by_npi(npi_number)
+    
+    # Save to Disk Cache
+    if result and not result.get("error"):
+        CACHE.set(cache_key, result)
+        
+    return result
+
+def cached_maps_validation(address_key: str, zip_code: str) -> Dict[str, Any]:
+    """Module-level wrapper for Maps validation with PERSISTENT shared caching."""
+    # address_key format: "Street Address|ZipCode"
+    cache_key = f"maps_{address_key.replace('|', '_')}_{zip_code}"
+    
+    # Check Disk Cache
+    cached = CACHE.get(cache_key)
+    if cached:
+        # print(f"[Cache Hit] Maps {address_key}")
+        return cached
+
+    # Fetch Live
+    street = address_key.split('|')[0]
+    result = _SHARED_MAPS_AGENT.validate_address(street, zip_code)
+    
+    # Save to Disk Cache
+    if result:
+        CACHE.set(cache_key, result)
+        
+    return result
+
+
+class AutoGenSupervisor:
     
     def __init__(self):
-        self.npi_agent = NPIAgent()
+        # Local agents for non-cached operations
         self.web_agent = WebValidationAgent()
         self.ocr_agent = OCRAgent()
-        self.maps_agent = MapsValidationAgent() 
         
         # --- FIX 1: Prioritize GEMINI API Key from environment ---
         # Get keys safely
@@ -53,11 +85,9 @@ class AutoGenSupervisor:
         if gemini_key:
             self.api_key = gemini_key
             self.model_to_use = GEMINI_MODEL_NAME
-            print(f"   [Supervisor Init] Using Gemini API ({self.model_to_use}).")
         elif openai_key:
             self.api_key = openai_key
             self.model_to_use = FALLBACK_MODEL_NAME
-            print(f"   [Supervisor Init] Using OpenAI Fallback API ({self.model_to_use}).")
         else:
             self.api_key = "MOCK_KEY"
             self.model_to_use = FALLBACK_MODEL_NAME
@@ -76,17 +106,12 @@ class AutoGenSupervisor:
             config_entry["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai/"
             config_entry["api_type"] = "openai" # Explicitly tell autogen to use openai client style
         
-        print(f"   [DEBUG] Model: '{self.model_to_use}' vs Expected: '{GEMINI_MODEL_NAME}'")
-        print(f"   [DEBUG] Config Entry: {config_entry}")
-
         self.config_list = [config_entry]
         
         # This generic configuration structure is what Autogen expects for the LLM
         self.llm_config = {
             "config_list": self.config_list,
             "timeout": 120,
-            # We keep 'client' generic, relying on autogen to choose the right connector
-            # based on the model name and installed packages (autogen[gemini]).
         }
 
     @observe(name="validate_provider_workflow")
@@ -94,19 +119,19 @@ class AutoGenSupervisor:
         
         try:
             structured_input = ComprehensiveProviderInput(**provider_input)
-            clean_input_json = structured_input.model_dump_json(indent=2)
         except Exception as e:
             return {"status": "Error", "message": f"Input Validation Failed: {str(e)}"}
         
-        # --- PHASE 1: CODE-DRIVEN PARALLEL EXECUTION (Using Cache) ---
+        # --- PHASE 1: CODE-DRIVEN PARALLEL EXECUTION (Using Persistent Cache) ---
         
-        npi_data = self.cached_npi_lookup(structured_input.demographics.npi)
+        # Use module-level cached functions
+        npi_data = cached_npi_lookup(structured_input.demographics.npi)
 
         primary_location = structured_input.locations[0] if structured_input.locations else None
         maps_data = None
         if primary_location:
             address_key = f"{primary_location.street}|{primary_location.zip_code}"
-            maps_data = self.cached_maps_validation(address_key, primary_location.zip_code)
+            maps_data = cached_maps_validation(address_key, primary_location.zip_code)
         
         pdf_data = self.ocr_agent.extract_data(pdf_path, use_llm=True) if pdf_path else None
         
@@ -115,13 +140,15 @@ class AutoGenSupervisor:
         name_to_match = structured_input.demographics.first_name.lower() + ' ' + structured_input.demographics.last_name.lower()
         npi_official_name = npi_data.get('official_name', '').lower() if npi_data and isinstance(npi_data, dict) else '' 
         name_score = fuzz.ratio(npi_official_name, name_to_match) 
-
+        
+        # Logic fix: Ensure npi_data is valid before checking 'is_active'
+        npi_active = npi_data.get('is_active') if npi_data else False
         maps_verified = maps_data and maps_data.get('verdict') == 'VERIFIED_ROOFTOP'
 
-        if npi_data and npi_data.get('is_active') and name_score > 95 and maps_verified:
+        if npi_active and name_score > 90 and maps_verified:
             return {
                 "status": "AUTO-VERIFIED (Golden Check)", 
-                "confidence": "100%", 
+                "confidence": 100, 
                 "reason": "Name, Active Status (NPPES), and Location (Maps) all confirmed via code logic.",
                 "npi_data": npi_data,
                 "maps_data": maps_data,
@@ -129,8 +156,6 @@ class AutoGenSupervisor:
             }
 
         # --- PHASE 3: LLM INTERVENTION (AutoGen) ---
-        
-        print("\n--- Ambiguity detected. Invoking AutoGen Supervisor for Reasoning ---")
         
         # Prepare context for the LLM
         initial_context = {
@@ -152,28 +177,51 @@ class AutoGenSupervisor:
             name="Validator_Agent",
             llm_config=self.llm_config,
             system_message=f"""You are a Healthcare Data Validator. 
-            Your goal is to resolve conflicts and synthesize a final verification verdict.
+            Your goal is to resolve conflicts and synthesize a final verification verdict into a PROFESSIONAL ADMINISTRATOR REPORT.
             
             Initial Code Findings: {json.dumps(initial_context, indent=2, default=str)}
             
             YOUR TASK:
             1. Analyze discrepancies between the NPI, MAPS, and Input data.
-            2. Calculate the final confidence level (0-100) based on source agreement.
-            3. Synthesize the confidence level (0-100) and provide a final status (VERIFIED/NEEDS_REVIEW/REJECTED).
-            4. End your final response with a single JSON block containing the 'confidence' and 'final_verdict' fields.
+            2. Produce a STRUCTURED REPORT in Markdown format.
+            3. End with a JSON block for the final verdict.
+
+            REPORT FORMAT (Strict Markdown):
+            
+            ## 📋 Executive Summary
+            [A clear, 1-2 sentence summary of the provider's status.]
+
+            ## 🔍 Data Source Analysis
+            - **NPI Registry**: [Status] - [Key details or mismatches]
+            - **Address Verification**: [Status] - [Notes on location validity]
+            - **Credentials**: [Status] - [Notes on PDF or license]
+
+            ## ⚖️ Discrepancy Reconciliation
+            [Explain how you resolved any conflicts. E.g., 'Official Name differs slightly but matches phonetically.']
+
+            ## ✅ Final Recommendation
+            [State the final verdict clearly.]
+
+            ---
+            
+            Example JSON Ending:
+            ```json
+            {{
+                "confidence": 95,
+                "final_verdict": "VERIFIED"
+            }}
+            ```
             
             When finished, reply 'TERMINATE'."""
         )
 
-        # We must re-register the tools here for the LLM's function calling logic to work
-        # The tools now return the cached results immediately.
+        # Register tools (using shared cached functions)
 
         @observe(name="tool_check_npi")
         @user_proxy.register_for_execution()
         @validator.register_for_llm(description="Check CMS NPI Registry (Data already available in initial context)")
         def check_npi(npi_number: Annotated[str, "The 10-digit NPI ID"]) -> str:
-            # We skip sleep here because the cache is fast, but if we retry in the NPI Agent itself, it helps.
-            return json.dumps(self.cached_npi_lookup(npi_number), default=str)
+            return json.dumps(cached_npi_lookup(npi_number), default=str)
 
         @observe(name="tool_read_pdf")
         @user_proxy.register_for_execution()
@@ -185,8 +233,7 @@ class AutoGenSupervisor:
         chat_message = f"Start validation. Resolve the conflicts using the initial context."
         
         # --- RATE LIMIT FIX: Add mandatory sleep before conversation start ---
-        print("   [Supervisor] Waiting 1 second to respect API rate limits...")
-        time.sleep(1) 
+        time.sleep(1) # Keeping a small sleep 
         
         # Start the Conversation with Retry Logic
         max_retries = 3
@@ -202,18 +249,33 @@ class AutoGenSupervisor:
                 success = True
                 break
             except Exception as e:
+                import random
                 error_str = str(e)
-                # Check for Rate Limit (429) or Quota issues
-                if "429" in error_str or "Resource Exhausted" in error_str or "quota" in error_str.lower():
+                print(f"[DEBUG] LLM Error: {error_str}")
+                
+                # Check for various forms of Rate Limit errors
+                is_rate_limit = (
+                    "429" in error_str or 
+                    "Resource Exhausted" in error_str or 
+                    "quota" in error_str.lower() or
+                    "rate limit" in error_str.lower()
+                )
+                
+                if is_rate_limit:
                     if attempt < max_retries - 1:
-                        wait_time = 10 * (2 ** attempt) # Exponential backoff: 10s, 20s, 40s
-                        print(f"   [Supervisor] Rate Limit hit (429). Retrying in {wait_time}s...")
+                        # Exponential backoff with Jitter
+                        delay = 10 * (2 ** attempt) 
+                        jitter = random.uniform(0.1, 3.0)
+                        wait_time = delay + jitter
+                        
+                        print(f"⚠️ Rate Limit Hit. Pausing for {wait_time:.2f}s... (Attempt {attempt+1}/{max_retries})")
                         time.sleep(wait_time)
                     else:
-                        print(f"   [Supervisor] Rate Limit persisted after {max_retries} retries.")
+                        print("❌ Max retries reached for Rate Limit.")
+                        pass
                 else:
-                    # Non-retryable error (e.g. Auth error, Bad Request)
-                    print(f"   [Supervisor] AutoGen Error: {e}")
+                    # If it's not a rate limit, don't retry blindly
+                    print(f"❌ Non-retriable error: {error_str}")
                     break
         
         # Clean up env var to avoid side effects
@@ -224,23 +286,37 @@ class AutoGenSupervisor:
              return {
                 "status": "NEEDS_REVIEW",
                 "confidence": 0,
-                "reason": "LLM Validation Failed: API Rate Limits or Connection Error.",
+                "reason": "LLM Validation Failed due to API limits or errors.",
                 "input_data": structured_input.model_dump()
             }
         
         # --- PHASE 4: EXTRACT LLM VERDICT ---
         final_message = user_proxy.chat_messages[validator][-1]['content']
         
+        # Parse JSON and Extract Report Text
+        report_text = final_message
         try:
-            json_match = final_message.rsplit('```json', 1)[-1].rsplit('```', 1)[0]
-            verdict = json.loads(json_match)
+            # 1. Extract JSON
+            if "```json" in final_message:
+                parts = final_message.rsplit('```json', 1)
+                report_body = parts[0]
+                json_part = parts[1].split('```', 1)[0]
+                
+                verdict = json.loads(json_part)
+                report_text = report_body.strip() # The markdown report
+            else:
+                # Fallback if no code block
+                verdict = {"status": "NEEDS_REVIEW", "confidence": 50, "final_verdict": "NEEDS_REVIEW"}
+            
             verdict['status'] = verdict.pop('final_verdict', 'NEEDS_REVIEW')
+            
         except Exception:
             verdict = {"status": "NEEDS_REVIEW", "confidence": 50, "reason": "LLM output unparseable."}
 
         return {
-            "status": verdict['status'],
-            "confidence": verdict['confidence'],
-            "reason": final_message,
-            "input_data": structured_input.model_dump()
+            "status": verdict.get('status', 'NEEDS_REVIEW'),
+            "confidence": verdict.get('confidence', 0),
+            "reason": report_text, # Now contains the Full Markdown Report
+            "input_data": structured_input.model_dump(),
+            "chat_history": user_proxy.chat_messages[validator]
         }

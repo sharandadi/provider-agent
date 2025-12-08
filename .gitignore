@@ -35,3 +35,6 @@ coding/
 # IDE
 .vscode/
 .idea/
+
+# Databases
+*.db
