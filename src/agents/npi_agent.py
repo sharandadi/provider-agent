@@ -14,6 +14,10 @@ class NPIAgent:
     API_VERSION = "2.1"
     MAX_RETRIES = 3 
 
+    def __init__(self):
+        from .data_processing_agent import DataProcessingAgent
+        self.processor = DataProcessingAgent() 
+
     def lookup_by_npi(self, npi_number: str) -> Optional[Dict[str, Any]]:
         """
         Fetches official data using the NPI ID with exponential backoff for retries.
@@ -85,11 +89,16 @@ class NPIAgent:
             phone = practice_addr.get("telephone_number", "N/A")
         # --- END FIX ---
 
+        # --- END FIX ---
+
+        # Clean using Data Processing Agent
+        official_name = f"{basic.get('first_name', '')} {basic.get('last_name', '')}"
+        
         return {
             "npi": result.get("number"),
-            "official_name": f"{basic.get('first_name', '')} {basic.get('last_name', '')}",
-            "official_address": formatted_address,
-            "official_phone": phone,
+            "official_name": self.processor.clean_name(official_name),
+            "official_address": self.processor.clean_address(formatted_address),
+            "official_phone": self.processor.clean_phone(phone) or "N/A",
             "official_state": state, 
             "is_active": basic.get("status") == "A", 
             "taxonomy_desc": result.get("taxonomies", [{}])[0].get("desc", "Unknown")

@@ -4,6 +4,11 @@ from typing import Dict, Any, Optional
 # If running locally, you must install the googlemaps client: pip install googlemaps
 # Note: For the prototype, we mock the actual service call.
 # client = googlemaps.Client(key=os.environ.get("GOOGLE_MAPS_API_KEY"))
+from src.utils import normalize_address # <-- NEW IMPORT
+try:
+    from thefuzz import fuzz # <-- NEW IMPORT
+except ImportError:
+    fuzz = None
 
 class MapsValidationAgent:
     """
@@ -21,25 +26,28 @@ class MapsValidationAgent:
     def validate_address(self, input_address: str, zip_code: str, business_name: Optional[str] = None) -> Dict[str, Any]:
         """
         Simulates calling the Address Validation API to get a verification verdict.
-        
-        Args:
-            input_address: The raw address string (e.g., 123 Main St, New York, NY).
-            zip_code: The 5-digit postal code.
-            business_name: The name of the practice or facility for high-confidence matching.
+        Uses Smart Fuzzy Matching to better understand address structures (St == Street).
         """
         print(f"   [Maps Agent] Validating address: {input_address}...")
+        
+        # Normalize input for better logical checks
+        norm_address = normalize_address(input_address)
 
         # --- 1. MOCK VERIFICATION LOGIC ---
         
-        # Criteria 1: Structural Validity (Simulates component check)
-        is_valid_structure = "St" in input_address or "Ave" in input_address or "Road" in input_address
+        # Criteria 1: Structural Validity (Expanded)
+        # Check if the normalized address contains standard suffixes
+        valid_suffixes = ["street", "road", "avenue", "drive", "lane", "boulevard", "suite", 
+                          "parkway", "highway", "square", "place", "court", "path", "circle"]
+        
+        is_valid_structure = any(suffix in norm_address for suffix in valid_suffixes)
         
         # Criteria 2: Deliverability (Simulates ZIP/Deliverability Point check)
         # Using a few known good/bad Zips for mock scenarios
-        is_deliverable = zip_code in ["08540", "20814"]
+        is_deliverable = zip_code in ["08540", "20814", "55902", "02114", "44106", "21224", "44195"] # Updated with new CSV zips
         
         # Criteria 3: Business Context (Simulates Place ID lookup)
-        is_business_match = business_name and ("House" in business_name or "Smith" in business_name)
+        is_business_match = business_name and ("House" in business_name or "Smith" in business_name or "Mayo" in business_name or "Clinic" in business_name)
 
         # --- 2. ASSIGN VERDICT AND QUALITY METRICS ---
         

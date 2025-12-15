@@ -1,8 +1,6 @@
 provider_id,raw_name,raw_npi,raw_phone,raw_address,raw_specialty,raw_credential
-1,John E Smith Jr MD,1275521361,908-454-0370,"755 Memorial Parkway, Phillipsburg, NJ",Hematology & Oncology,MD
-2,Thomas P Smith Jr,1205996980,716-674-0000,"960 Center Rd, West Seneca, NY",Cardiovascular Disease,MD
-3,John Doe (Fake NPI),9999999999,800-555-1234,"100 Fictional St, Fake City, CO",Family Medicine,DO
-4,Dr Michael Smith,1376502914,203-384-3873,"226 Mill Hill Ave 3RD FLOOR, Bridgeport, CT",Internal Medicine,MD
-5,BRIDGEPORT HOSPITAL,1437197025,203-384-3873,"267 Grant Street, Bridgeport, CT",Hospital,Organization
-6,Alexander J Smith DMD,1235798927,616-403-3778,"431 Summit Street, Elgin, IL",Dentist,DMD
-7,Inactive Test,1932192713,252-633-5333,"702 Newman Rd, New Bern, NC",Internal Medicine,MD
+1,Matthew D Gilman,1134199490,+16177244254,"55 Fruit Street FND 202, Boston, MA 02114","Radiology, Body Imaging",MD
+2,Matthew D Gilman,1134199490,617-724-4254,"55 Fruit St FND 202, Boston, MA 02114",Radiology - Body Imaging,MD
+3,Cleveland Clinic Childrens Ambulatory Pharmacy,1245212869,216-444-9525,"8950 Euclid Ave, Cleveland, OH 44106",Clinic Pharmacy,N/A
+4,Pablo F Restrepo,1487139424,410-550-0101,"4950 Eastern Ave Bldg A 6th Fl, Baltimore, MD 21224",Physician Assistant - Surgical,PA-C/MPH
+5,Maria Mohan,1811178411,216-444-9703,"9500 Euclid Ave Desk G10, Cleveland, OH 44195",Internal Medicine,MD

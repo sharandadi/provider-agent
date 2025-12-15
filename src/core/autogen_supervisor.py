@@ -7,7 +7,9 @@ import pandas as pd
 from src.agents.npi_agent import NPIAgent
 from src.agents.web_agent import WebValidationAgent
 from src.agents.ocr_agent import OCRAgent
+from src.utils import normalize_provider_name # <-- NEW IMPORT
 from src.agents.maps_agent import MapsValidationAgent
+from src.agents.data_processing_agent import DataProcessingAgent # <-- NEW IMPORT
 from src.models import ComprehensiveProviderInput
 from src.core.cache_manager import CACHE # <-- NEW: Persistent Cache
 from thefuzz import fuzz
@@ -75,6 +77,7 @@ class AutoGenSupervisor:
         # Local agents for non-cached operations
         self.web_agent = WebValidationAgent()
         self.ocr_agent = OCRAgent()
+        self.cleaner_agent = DataProcessingAgent() # <-- Initialize Cleaner
         
         # --- FIX 1: Prioritize GEMINI API Key from environment ---
         # Get keys safely
@@ -117,6 +120,34 @@ class AutoGenSupervisor:
     @observe(name="validate_provider_workflow")
     def validate_provider(self, provider_input: Dict[str, Any], pdf_path: str = None) -> Dict[str, Any]:
         
+        # 0. Intelligent Data Cleaning
+        try:
+            # Use LLM to fix structural issues, typos, or mixed fields before validation starts.
+            clean_input_dict = self.cleaner_agent.clean_record_with_llm(provider_input)
+            
+            # Map back to our expected input structure if the LLM changed keys significantly, 
+            # or rely on the agent to return compatible keys (our prompt asked for specific keys).
+            # We merge cleaning results back into original to preserve extra fields but overwrite cleaned ones.
+            provider_input.update(clean_input_dict)
+            
+            # Ensure nested structure for Pydantic if flat keys were returned
+            if 'demographics' in provider_input:
+                 provider_input['demographics']['first_name'] = clean_input_dict.get('first_name') or provider_input['demographics'].get('first_name')
+                 provider_input['demographics']['last_name'] = clean_input_dict.get('last_name') or provider_input['demographics'].get('last_name')
+                 provider_input['demographics']['npi'] = clean_input_dict.get('npi') or provider_input['demographics'].get('npi')
+                 provider_input['demographics']['contact_phone'] = clean_input_dict.get('contact_phone') or provider_input['demographics'].get('contact_phone')
+            
+            # Fix Address Mapping (Critical for Maps/Web Agent)
+            if 'locations' in provider_input and len(provider_input['locations']) > 0:
+                 # Update the primary location
+                 provider_input['locations'][0]['street'] = clean_input_dict.get('street_address') or provider_input['locations'][0].get('street')
+                 provider_input['locations'][0]['city'] = clean_input_dict.get('city') or provider_input['locations'][0].get('city')
+                 provider_input['locations'][0]['state'] = clean_input_dict.get('state') or provider_input['locations'][0].get('state')
+                 provider_input['locations'][0]['zip_code'] = clean_input_dict.get('zip_code') or provider_input['locations'][0].get('zip_code')
+        except Exception as e:
+            print(f"   [Supervisor] ⚠️ Data Cleaning Failed: {e}. Proceeding with raw input.")
+            # Fallback: Do nothing, use original provider_input
+        
         try:
             structured_input = ComprehensiveProviderInput(**provider_input)
         except Exception as e:
@@ -133,6 +164,38 @@ class AutoGenSupervisor:
             address_key = f"{primary_location.street}|{primary_location.zip_code}"
             maps_data = cached_maps_validation(address_key, primary_location.zip_code)
         
+        
+        # --- WEB VALIDATION (ScrapeGraph) ---
+        # Run this in parallel conceptually (or just sequential here for simplicity)
+        print(f"   [Supervisor] 🌍 Running Web Agent via ScrapeGraph...")
+        web_data = {}
+        try:
+            # Construct address string
+            addr_str = f"{primary_location.street}, {primary_location.city}, {primary_location.state}" if primary_location else ""
+            
+            # Robust Name Construction (Using Utility)
+            fname = structured_input.demographics.first_name or ""
+            lname = structured_input.demographics.last_name or ""
+            raw_full_name = f"{fname} {lname}".strip()
+            
+            # Normalize it!
+            clean_name = normalize_provider_name(raw_full_name)
+            
+            # Fallback if name is missing or empty after cleaning
+            if not clean_name and structured_input.demographics.npi:
+                clean_name = f"NPI {structured_input.demographics.npi}"
+            
+            web_data = self.web_agent.verify_contact_info(
+                name=clean_name,
+                address=addr_str,
+                input_phone=structured_input.demographics.contact_phone,
+                npi=structured_input.demographics.npi, # <-- Pass NPI for better search
+                specialty=(structured_input.professional_details.specialties[0] if structured_input.professional_details.specialties else None) # <-- Fixed Attribute Access
+            )
+        except Exception as e:
+            print(f"   [Supervisor] Web Agent Failed: {e}")
+            web_data = {"error": str(e)}
+
         pdf_data = self.ocr_agent.extract_data(pdf_path, use_llm=True) if pdf_path else None
         
         # --- PHASE 2: CODE-BASED CONFLICT CHECK (Fast Win) ---
@@ -144,7 +207,10 @@ class AutoGenSupervisor:
         # Logic fix: Ensure npi_data is valid before checking 'is_active'
         npi_active = npi_data.get('is_active') if npi_data else False
         maps_verified = maps_data and maps_data.get('verdict') == 'VERIFIED_ROOFTOP'
-
+        
+        # Strict: Web match helps but isn't strictly required for "Golden Check" yet unless we want it to be.
+        # For now, let's keep Golden Check fast (NPI+Maps).
+        
         if npi_active and name_score > 90 and maps_verified:
             return {
                 "status": "AUTO-VERIFIED (Golden Check)", 
@@ -152,6 +218,7 @@ class AutoGenSupervisor:
                 "reason": "Name, Active Status (NPPES), and Location (Maps) all confirmed via code logic.",
                 "npi_data": npi_data,
                 "maps_data": maps_data,
+                "web_data": web_data, # Return it even if auto-verified
                 "input_data": structured_input.model_dump()
             }
 
@@ -161,6 +228,7 @@ class AutoGenSupervisor:
         initial_context = {
             "input_data": structured_input.model_dump(),
             "npi_initial_check": npi_data,
+            "web_scrape_verification": web_data, # <-- ADDED
             "pdf_data_extracted": pdf_data if isinstance(pdf_data, dict) else "N/A",
             "maps_validation": maps_data 
         }
@@ -170,7 +238,64 @@ class AutoGenSupervisor:
             human_input_mode="NEVER",
             max_consecutive_auto_reply=10,
             is_termination_msg=lambda x: x.get("content", "").rstrip().endswith("TERMINATE"),
-            code_execution_config={"work_dir": "coding", "use_docker": False},
+            code_execution_config={
+                "work_dir": "coding", 
+                "use_docker": False,
+                # FIX: Explicitly restrict execution to avoid trying to run JSON blocks
+                # We only want to execute valid tool codes or python scripts if any are generated.
+                # 'json' is often misidentified as a language to run by the executor if not filtered.
+                # (Note: Autogen's default Executor might need 'executor' key for newer versions, 
+                # but 'messages' filtering or language check is implicit. 
+                # We can set specific languages if supported or rely on the fact that standard executor 
+                # shouldn't execute json unless it thinks it is unknown code).
+                # A safer way in recent AutoGen is usually effectively handled by not registering 
+                # a json executor, but here we likely just need to ensure the prompt doesn't confuse it.
+                # However, cleaner fix:
+            },
+        )
+        
+        # Override the default executor selection to be stricter if needed, but for now, 
+        # let's try to just prevent the UserProxy from treating the final JSON as code.
+        # We can do this by instructing the LLM to wrap JSON in specific non-executable blocks 
+        # OR we can just ignore execution errors on the last turn.
+        
+        # ACTUALLY BETTER FIX: 
+        # The prompt asks for ```json. The UserProxy sees code block.
+        # We should disable code execution for the final turn or ensure the executor ignores "json" language.
+        # In current AutoGen, we can't easily filter languages in the simple dict config without custom classes.
+        # So we will change the prompt to NOT use a code block for the JSON, or assume the error is benign 
+        # if it occurs on the step before TERMINATE.
+        
+        # Let's try to disable execution for unknown languages by relying on the default behavior 
+        # but the error comes from "unknown language json". 
+        # This implies it TRIES to find an executor for "json".
+        
+        # We will use a custom UserProxyAgent that overrides `run_code` or `execute_code_blocks`?
+        # Simpler: Update the prompt to use a different format OR valid python dict? 
+        # NO, prompt says JSON.
+        
+        # Let's modify the Prompt to say "Return the JSON block" but maybe wrap it in a text block?
+        # OR just handle the exception in the supervisor loop? No, AutoGen crashes inside `initiate_chat`.
+        
+        # PROPOSED FIX: Turn off code execution for the UserProxy entirely?
+        # NO, we need it for Tool Execution (if tools are executed by code).
+        # Wait, we are using `register_for_execution` which uses `execute_function` logic, NOT `execute_code` logic.
+        # If we are using Function Calling (tools), we might NOT need `code_execution_config` at all 
+        # unless we expect the LLM to write Python scripts.
+        # The tools `check_npi` etc are registered functions.
+        
+        # Let's TRY disabling code execution config (set to False) and solely rely on function calling.
+        # If the LLM is writing python code to run tools, we need it. 
+        # But `register_for_llm` implies native function calling.
+        
+        user_proxy = autogen.UserProxyAgent(
+            name="Admin",
+            human_input_mode="NEVER",
+            max_consecutive_auto_reply=10,
+            is_termination_msg=lambda x: x.get("content", "").rstrip().endswith("TERMINATE"),
+            # FIX: Disable code execution (script running). We only want Function Calling.
+            # This prevents it from trying to 'run' the JSON code block.
+            code_execution_config=False, 
         )
 
         validator = autogen.AssistantAgent(
@@ -182,7 +307,7 @@ class AutoGenSupervisor:
             Initial Code Findings: {json.dumps(initial_context, indent=2, default=str)}
             
             YOUR TASK:
-            1. Analyze discrepancies between the NPI, MAPS, and Input data.
+            1. Analyze discrepancies between the NPI, MAPS, WEB SEARCH, and Input data.
             2. Produce a STRUCTURED REPORT in Markdown format.
             3. End with a JSON block for the final verdict.
 
@@ -193,6 +318,7 @@ class AutoGenSupervisor:
 
             ## 🔍 Data Source Analysis
             - **NPI Registry**: [Status] - [Key details or mismatches]
+            - **Web/Online Presence**: [Status] - [Website found? Phone match?]
             - **Address Verification**: [Status] - [Notes on location validity]
             - **Credentials**: [Status] - [Notes on PDF or license]
 
@@ -291,10 +417,22 @@ class AutoGenSupervisor:
             }
         
         # --- PHASE 4: EXTRACT LLM VERDICT ---
-        final_message = user_proxy.chat_messages[validator][-1]['content']
+        # Safe extraction if ChatResult object or raw messages
+        final_message = ""
+        try:
+            if hasattr(user_proxy, 'chat_messages') and validator in user_proxy.chat_messages:
+                 final_message = user_proxy.chat_messages[validator][-1]['content']
+            else:
+                 # Fallback for weird autogen states
+                 final_message = "No response from validator."
+        except:
+             final_message = "Error extracting response."
+
         
         # Parse JSON and Extract Report Text
         report_text = final_message
+        verdict = {}
+        
         try:
             # 1. Extract JSON
             if "```json" in final_message:
@@ -304,19 +442,43 @@ class AutoGenSupervisor:
                 
                 verdict = json.loads(json_part)
                 report_text = report_body.strip() # The markdown report
+            elif "{" in final_message and "}" in final_message:
+                 # Try to find JSON blob blindly
+                 start = final_message.rfind("{")
+                 end = final_message.rfind("}") + 1
+                 json_part = final_message[start:end]
+                 verdict = json.loads(json_part)
+                 report_text = final_message[:start].strip()
+
             else:
                 # Fallback if no code block
-                verdict = {"status": "NEEDS_REVIEW", "confidence": 50, "final_verdict": "NEEDS_REVIEW"}
+                verdict = {"status": "NEEDS_REVIEW", "confidence": 50}
             
-            verdict['status'] = verdict.pop('final_verdict', 'NEEDS_REVIEW')
+            # --- RULE: STRICT CONFIDENCE CHECK ---
+            # User Requirement: Mark verified ONLY if confidence > 90
+            final_status = verdict.get('status', 'NEEDS_REVIEW').upper()
+            final_conf = verdict.get('confidence', 0)
             
-        except Exception:
-            verdict = {"status": "NEEDS_REVIEW", "confidence": 50, "reason": "LLM output unparseable."}
+            if final_status == 'VERIFIED' and final_conf <= 90:
+                final_status = "NEEDS_REVIEW"
+                verdict['reason'] = verdict.get('reason', '') + "\n\n[System Override] Downgraded from VERIFIED because confidence score ({}%) is not above 90%.".format(final_conf)
+                
+            verdict['status'] = final_status
+            
+            # ENSURE REASON IS SET
+            if not verdict.get('reason'):
+                 # If LLM didn't put 'reason' in JSON, use the report body
+                 verdict['reason'] = report_text if report_text else "No detailed reason provided by agent."
+            
+        except Exception as e:
+            print(f"[Supervisor] Parsing Error: {e}")
+            verdict = {"status": "NEEDS_REVIEW", "confidence": 0, "reason": f"Error parsing LLM verdict: {final_message[:200]}..."}
 
         return {
             "status": verdict.get('status', 'NEEDS_REVIEW'),
             "confidence": verdict.get('confidence', 0),
-            "reason": report_text, # Now contains the Full Markdown Report
+            "reason": verdict.get('reason', report_text), # Use verdict reason first, else full text
+            "web_data": web_data, # <-- Expose raw web data for UI
             "input_data": structured_input.model_dump(),
-            "chat_history": user_proxy.chat_messages[validator]
+            "chat_history": user_proxy.chat_messages[validator] if hasattr(user_proxy, 'chat_messages') else []
         }

@@ -81,5 +81,29 @@ class AuditAgent:
         except Exception as e:
             return f"Error: Failed to log audit action: {e}"
 
+    def log_qa_metrics(self, record_id: str, qa_report: Dict[str, Any]) -> str:
+        """
+        Logs detailed QA metrics for a specific provider record to `qa_metrics` collection.
+        This enables the Analytics Agent to calculate trends over time.
+        """
+        if db is None:
+            return f"Mock Log: QA Metrics for {record_id} recorded."
+            
+        try:
+            metric_data = {
+                "record_id": record_id,
+                "score": qa_report.get("quality_score", 0),
+                "status": qa_report.get("status", "UNKNOWN"),
+                "issues": json.dumps(qa_report.get("issues", [])), # Store simple JSON for issues list
+                "timestamp": firestore.SERVER_TIMESTAMP,
+            }
+            
+            # Store in specific metrics collection
+            metrics_path = f"artifacts/{self.app_id}/public/data/qa_metrics"
+            db.collection(metrics_path).add(metric_data)
+            return f"Success: QA Metrics for {record_id} recorded."
+        except Exception as e:
+            return f"Error: Failed to log QA metrics: {e}"
+
 # --- NOTE ---
 # You must now update the autogen_supervisor.py file to call this AuditAgent
