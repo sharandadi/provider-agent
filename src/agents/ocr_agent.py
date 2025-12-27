@@ -2,11 +2,10 @@ import os # CRITICAL FIX: Ensure 'os' is defined for os.getenv and os.path.exist
 import json
 from typing import Dict, Any, List, Optional, Union
 
-# --- TEMPORARY FIX: SYSTEM BINARIES DISABLED ---
-# pytesseract and pdf2image require system installation (Tesseract/Poppler).
-# We comment them out to prevent the app from crashing during initialization.
-# import pytesseract
-# from pdf2image import convert_from_path
+# --- DOCKER FIX: SYSTEM BINARIES ENABLED ---
+import pytesseract
+from pdf2image import convert_from_path
+# -----------------------------------------------
 # -----------------------------------------------
 
 # Try importing OpenAI, but allow the code to run without it (graceful degradation)
@@ -64,9 +63,16 @@ class OCRAgent:
             return {"error": "File not found"}
 
         # 1. Vision Layer: Extract Raw Text via OCR
-        # --- TEMPORARY FIX IMPLEMENTED HERE: Bypass failing imports and system calls ---
-        raw_text = self._mock_extraction()
-        # --- End of Temporary Fix ---
+        # 1. Vision Layer: Extract Raw Text via OCR
+        # --- REAL EXTRACTION ENABLED FOR DOCKER ---
+        try:
+             images = convert_from_path(pdf_path)
+             raw_text = ""
+             for img in images:
+                 raw_text += pytesseract.image_to_string(img)
+        except Exception as e:
+             print(f"   [OCR Agent] OCR Error, fallback to mock: {e}")
+             raw_text = self._mock_extraction()
 
         # 2. Intelligence Layer: Clean & Structure via LLM
         if use_llm and self.client:

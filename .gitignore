@@ -38,3 +38,4 @@ coding/
 
 # Databases
 *.db
+.vercel
